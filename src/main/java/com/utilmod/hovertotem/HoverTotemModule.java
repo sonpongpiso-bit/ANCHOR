@@ -15,25 +15,32 @@ import net.minecraft.world.item.Items;
 
 /**
  * Hover Totem.
- * - Opening the inventory selects hotbar slot 9.
- * - Hovering a totem: offhand empty of totems -> totem goes to offhand, then another totem goes to slot 9.
- *                     offhand already has a totem -> the hovered totem goes to slot 9.
+ * - Opening the inventory selects hotbar slot 9 (config: selectSlotOnOpen).
+ * - Hovering a totem performs exactly ONE transfer into ONE empty hand:
+ *     offhand has no totem                      -> hovered totem goes to the offhand,
+ *     else mainhand (selected slot) has no totem -> hovered totem goes to the mainhand,
+ *     else (both hands have totems)              -> nothing.
+ * A single totem is never moved into both hands. After a transfer, further transfers wait a couple of ticks
+ * and re-read the real inventory state first, so repeated hover detection cannot cause duplicate actions.
  * All moves are vanilla SWAP clicks through MultiPlayerGameMode, so the server gets normal container-click packets.
  */
 public final class HoverTotemModule extends Module {
     public static final String ID = "hover_totem";
 
-    private static final int HOTBAR9_MENU_SLOT = 44;
+    private static final int HOTBAR_FIRST_MENU_SLOT = 36; // menu slots 36..44 = hotbar 1..9
     private static final int OFFHAND_MENU_SLOT = 45;
-    private static final int HOTBAR9_BUTTON = 8;
     private static final int OFFHAND_BUTTON = 40;
+    /** Ticks to wait after a transfer before the next one (lets the server confirm / correct the state). */
+    private static final int TRANSFER_COOLDOWN_TICKS = 2;
 
     private boolean selectSlotOnOpen = true;
     private boolean inventoryWasOpen;
+    private int tickCounter;
+    private int lastTransferTick = -100;
 
     public HoverTotemModule() {
         super(ID, "Hover Totem",
-                "Hover a totem in your inventory to move it to the offhand / hotbar slot 9.", true);
+                "Hover a totem in your inventory to move it to an empty hand (offhand first, then mainhand).", true);
     }
 
     @Override
@@ -55,6 +62,8 @@ public final class HoverTotemModule extends Module {
 
     @Override
     public void onTick(Minecraft mc) {
+        tickCounter++;
+
         LocalPlayer player = mc.player;
         if (player == null || mc.gameMode == null || !(mc.screen instanceof InventoryScreen screen)) {
             inventoryWasOpen = false;
@@ -63,13 +72,16 @@ public final class HoverTotemModule extends Module {
 
         if (!inventoryWasOpen) {
             inventoryWasOpen = true;
+            lastTransferTick = -100;
             if (selectSlotOnOpen) {
                 Inventory inventory = player.getInventory();
-                if (inventory.getSelectedSlot() != HOTBAR9_BUTTON) {
-                    inventory.setSelectedSlot(HOTBAR9_BUTTON); // synced by the game's normal per-tick slot sync
+                if (inventory.getSelectedSlot() != 8) {
+                    inventory.setSelectedSlot(8); // synced by the game's normal per-tick slot sync
                 }
             }
         }
+
+        if (tickCounter - lastTransferTick < TRANSFER_COOLDOWN_TICKS) return;
 
         Slot hovered = ((AbstractContainerScreenAccessor) screen).utilmod$getHoveredSlot();
         if (hovered == null || !isTotem(hovered.getItem())) return;
@@ -77,31 +89,25 @@ public final class HoverTotemModule extends Module {
         int index = hovered.index;
         if (index < 9 || index > 44) return; // main inventory + hotbar only
 
+        // Re-read the real inventory state right now (never a cached value).
         InventoryMenu menu = player.inventoryMenu;
+        int selected = player.getInventory().getSelectedSlot();
+        int mainhandMenuSlot = HOTBAR_FIRST_MENU_SLOT + selected;
         boolean offhandHasTotem = isTotem(menu.getSlot(OFFHAND_MENU_SLOT).getItem());
+        boolean mainhandHasTotem = isTotem(menu.getSlot(mainhandMenuSlot).getItem());
 
         if (!offhandHasTotem) {
-            swap(mc, player, menu, index, OFFHAND_BUTTON);
-            if (!isTotem(menu.getSlot(HOTBAR9_MENU_SLOT).getItem())) {
-                int other = findOtherTotem(menu);
-                if (other != -1) {
-                    swap(mc, player, menu, other, HOTBAR9_BUTTON);
-                }
-            }
-        } else if (index != HOTBAR9_MENU_SLOT && !isTotem(menu.getSlot(HOTBAR9_MENU_SLOT).getItem())) {
-            swap(mc, player, menu, index, HOTBAR9_BUTTON);
+            transfer(mc, player, menu, index, OFFHAND_BUTTON);          // offhand first
+        } else if (!mainhandHasTotem) {
+            transfer(mc, player, menu, index, selected);                // then mainhand (selected hotbar slot)
         }
+        // both hands already hold totems: do nothing
     }
 
-    private static void swap(Minecraft mc, LocalPlayer player, InventoryMenu menu, int menuSlot, int button) {
+    /** Exactly one vanilla swap click; marks the cooldown so the next transfer re-reads the real state. */
+    private void transfer(Minecraft mc, LocalPlayer player, InventoryMenu menu, int menuSlot, int button) {
         mc.gameMode.handleContainerInput(menu.containerId, menuSlot, button, ContainerInput.SWAP, player);
-    }
-
-    private static int findOtherTotem(InventoryMenu menu) {
-        for (int i = 9; i < HOTBAR9_MENU_SLOT; i++) {
-            if (isTotem(menu.getSlot(i).getItem())) return i;
-        }
-        return -1;
+        lastTransferTick = tickCounter;
     }
 
     private static boolean isTotem(ItemStack stack) {
