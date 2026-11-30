@@ -31,7 +31,7 @@ import java.util.List;
  *  - place obsidian at the remembered target if it is missing (500 ms cooldown, only when actually needed),
  *  - place an end crystal ONLY if the crosshair is on the target obsidian and no crystal is there yet,
  *  - always end the tick holding the end crystal.
- * Crystal actions (break / place) are spaced by actionDelayTicks (default 2 = 100 ms).
+ * Crystal actions (break / place) are spaced by actionDelayTicks (default 1 = 50 ms).
  * A crystal that is already present (crosshair on it) is broken first, without placing another one.
  * All actions use the vanilla paths (useItemOn / attack), so the server sees normal packets.
  * Every real slot switch is recorded for the hotbar display, in order.
@@ -40,10 +40,12 @@ public final class CrystalModule extends Module {
     public static final String ID = "crystal";
 
     private static final double PLACE_RANGE_SQR = 5.0 * 5.0;
+    /** How long each displayed hotbar slot stays visible for Crystal (visual only). */
+    private static final long ANIM_HOLD_NANOS = 70_000_000L;
 
     // ---- config ----
     private long obsidianCooldownMs = 500;
-    private int actionDelayTicks = 1;    // gap between crystal actions (break / place), 2 = 100 ms
+    private int actionDelayTicks = 1;    // gap between crystal actions (break / place), 1 = 50 ms
     private boolean swingHand = true;
     private boolean hotbarAnimation = true;
 
@@ -230,7 +232,7 @@ public final class CrystalModule extends Module {
         if (previous == slot) return;
         inventory.setSelectedSlot(slot);
         if (hotbarAnimation) {
-            HotbarAnimation.recordSwitch(previous, slot);
+            HotbarAnimation.recordSwitch(previous, slot, ANIM_HOLD_NANOS);
         }
     }
 
