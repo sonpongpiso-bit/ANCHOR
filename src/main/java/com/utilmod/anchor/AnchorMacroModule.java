@@ -30,7 +30,7 @@ import java.util.ArrayDeque;
  * One sequence per right-click activation (press -> release):
  *  - Looking at an existing respawn anchor (any held item): [charge if uncharged] -> detonate (slot 9).
  *  - Holding an anchor and looking at a block: place -> charge -> detonate (slot 9).
- * Actions are spaced by a configurable number of ticks (default 1 = 50 ms). Holding right-click
+ * Actions are spaced by configurable tick gaps (0 = same tick, 1 = 50 ms). Holding right-click
  * never starts a second sequence; releasing and pressing again allows exactly one new one.
  * All actions go through the vanilla interaction path (MultiPlayerGameMode#useItemOn).
  */
@@ -43,8 +43,8 @@ public final class AnchorMacroModule extends Module {
     private int detonateSlot = 8;           // hotbar index (config value 9 = index 8)
     private boolean hotbarAnimation = true; // visual-only display of every real slot switch
     private boolean swingHand = true;       // vanilla sends an arm swing per successful interaction
-    private int placeToChargeTicks = 1;     // ticks between placing and charging (1 = 50 ms)
-    private int chargeToDetonateTicks = 1;  // ticks between charging and detonating
+    private int placeToChargeTicks = 0;     // ticks between placing and charging (0 = same tick)
+    private int chargeToDetonateTicks = 1;  // ticks between charging and detonating (1 = 50 ms)
 
     // ---- state ----
     private boolean triggered;              // a sequence was started during this right-click hold
@@ -80,10 +80,10 @@ public final class AnchorMacroModule extends Module {
             swingHand = section.get("swingHand").getAsBoolean();
         }
         if (section.has("placeToChargeTicks") && section.get("placeToChargeTicks").isJsonPrimitive()) {
-            placeToChargeTicks = Math.max(1, Math.min(10, section.get("placeToChargeTicks").getAsInt()));
+            placeToChargeTicks = Math.max(0, Math.min(10, section.get("placeToChargeTicks").getAsInt()));
         }
         if (section.has("chargeToDetonateTicks") && section.get("chargeToDetonateTicks").isJsonPrimitive()) {
-            chargeToDetonateTicks = Math.max(1, Math.min(10, section.get("chargeToDetonateTicks").getAsInt()));
+            chargeToDetonateTicks = Math.max(0, Math.min(10, section.get("chargeToDetonateTicks").getAsInt()));
         }
     }
 
@@ -233,7 +233,12 @@ public final class AnchorMacroModule extends Module {
             steps.clear();
             return;
         }
-        nextStepTick = tickCounter + (step == Step.PLACE ? placeToChargeTicks : chargeToDetonateTicks);
+
+        int delay = step == Step.PLACE ? placeToChargeTicks : chargeToDetonateTicks;
+        nextStepTick = tickCounter + delay;
+        if (delay == 0 && !steps.isEmpty()) {
+            runNextStep(mc, player, level, inventory); // 0-tick gap: next action in the same tick, in order
+        }
     }
 
     /**
