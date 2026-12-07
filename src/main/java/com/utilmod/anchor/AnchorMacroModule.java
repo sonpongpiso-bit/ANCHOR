@@ -3,13 +3,18 @@ package com.utilmod.anchor;
 import com.google.gson.JsonObject;
 import com.utilmod.mixin.MinecraftAccessor;
 import com.utilmod.module.Module;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.VanillaHudElements;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -27,35 +32,44 @@ import java.util.ArrayDeque;
 /**
  * Anchor Macro.
  *
- * One sequence per right-click activation (press -> release):
+ * ONE right-click press runs the whole sequence (you do not have to keep holding):
  *  - Looking at an existing respawn anchor (any held item): [charge if uncharged] -> detonate (slot 9).
  *  - Holding an anchor and looking at a block: place -> charge -> detonate (slot 9).
- * Exactly one action per tick (1 tick = 50 ms between actions). Holding right-click never starts a
- * second sequence; releasing and pressing again allows exactly one new one.
+ * Place and charge go out in the same tick (in order), the detonation follows exactly 1 tick (50 ms) later.
+ * Holding right-click never repeats the sequence; a new click is required for the next one.
+ *
+ * Scheduling: the press and every step are checked every rendered frame (and every tick as a fallback
+ * when the HUD is hidden), with real-time deadlines, so nothing waits for a tick boundary.
+ *
+ * Safety: nothing is activated (and a running sequence is cancelled) while you are eating/drinking,
+ * blocking with a shield, or crystal fighting (end crystal in hand, on the crosshair, or within 6 blocks).
+ *
  * All actions go through the vanilla interaction path (MultiPlayerGameMode#useItemOn): one slot sync and
  * one use-item-on packet per action, nothing extra.
- * Every real slot switch is recorded for the hotbar display, held for one tick so it matches the switching speed.
  */
 public final class AnchorMacroModule extends Module {
     public static final String ID = "anchor_macro";
 
     private enum Step { PLACE, CHARGE, DETONATE }
 
-    /** Exactly 1 tick (50 ms) between actions. */
-    private static final int STEP_TICKS = 1;
-    /** Each displayed hotbar slot stays up for one tick, matching the real switching speed (visual only). */
-    private static final long ANIM_HOLD_NANOS = 50_000_000L;
+    private static final long TICK_NANOS = 50_000_000L;
+    /** Each displayed hotbar slot stays up about one frame, so the display finishes with the real switching. */
+    private static final long ANIM_HOLD_NANOS = 20_000_000L;
+    /** Crystals within this many blocks of the player count as "crystal fighting". */
+    private static final double CRYSTAL_RADIUS = 6.0;
 
     // ---- config ----
     private int detonateSlot = 8;           // hotbar index (config value 9 = index 8)
     private boolean hotbarAnimation = true; // visual-only display of every real slot switch
     private boolean swingHand = true;       // vanilla sends an arm swing per successful interaction
+    private int chargeDelayTicks = 0;       // place -> charge (0 = same tick, still in order)
+    private int detonateDelayTicks = 1;     // charge -> detonate (1 = 50 ms)
 
     // ---- state ----
-    private boolean triggered;              // a sequence was started during this right-click hold
+    private boolean wasDown;                // right-click state last time we looked (edge detection)
+    private boolean holdTriggered;          // this hold already started a sequence
     private final ArrayDeque<Step> steps = new ArrayDeque<>();
-    private int nextStepTick;
-    private int tickCounter;
+    private long nextStepNanos;
     private int anchorSlot = -1;            // PLACE only
     private BlockHitResult placeHit;        // PLACE only
     private BlockPos anchorPos;
@@ -64,12 +78,19 @@ public final class AnchorMacroModule extends Module {
 
     public AnchorMacroModule() {
         super(ID, "Anchor Macro",
-                "Place, charge and detonate a respawn anchor once per right-click.", true);
+                "Place, charge and detonate a respawn anchor with one right-click.", true);
+        // Per-frame hook (draws nothing): removes the wait for the next tick boundary.
+        HudElementRegistry.attachElementBefore(VanillaHudElements.HOTBAR,
+                Identifier.fromNamespaceAndPath("utilmod", "anchor_macro_frame"),
+                (graphics, deltaTracker) -> {
+                    if (isEnabled()) update(Minecraft.getInstance());
+                });
     }
 
     @Override
     protected void onDisable() {
         reset();
+        holdTriggered = false;
     }
 
     @Override
@@ -84,7 +105,13 @@ public final class AnchorMacroModule extends Module {
         if (section.has("swingHand") && section.get("swingHand").isJsonPrimitive()) {
             swingHand = section.get("swingHand").getAsBoolean();
         }
-        // Timing is fixed at 1 tick; old tick keys in the config file are ignored.
+        // New key names on purpose: old saved tick values from earlier versions cannot override these.
+        if (section.has("chargeDelayTicks") && section.get("chargeDelayTicks").isJsonPrimitive()) {
+            chargeDelayTicks = Math.max(0, Math.min(10, section.get("chargeDelayTicks").getAsInt()));
+        }
+        if (section.has("detonateDelayTicks") && section.get("detonateDelayTicks").isJsonPrimitive()) {
+            detonateDelayTicks = Math.max(0, Math.min(10, section.get("detonateDelayTicks").getAsInt()));
+        }
     }
 
     @Override
@@ -92,37 +119,49 @@ public final class AnchorMacroModule extends Module {
         section.addProperty("detonateSlot", detonateSlot + 1);
         section.addProperty("hotbarAnimation", hotbarAnimation);
         section.addProperty("swingHand", swingHand);
+        section.addProperty("chargeDelayTicks", chargeDelayTicks);
+        section.addProperty("detonateDelayTicks", detonateDelayTicks);
     }
 
     @Override
     public void onTick(Minecraft mc) {
-        tickCounter++;
+        update(mc); // fallback path (also the only one while the HUD is hidden)
+    }
 
+    /** Safe to call any number of times per tick / frame: press detection is edge-latched. */
+    private void update(Minecraft mc) {
         LocalPlayer player = mc.player;
         ClientLevel level = mc.level;
-        if (player == null || level == null || mc.gameMode == null || mc.screen != null
-                || !mc.options.keyUse.isDown()) {
-            reset(); // right-click released (or no longer valid): stop immediately, allow a new activation
+        boolean down = mc.options.keyUse.isDown();
+
+        if (player == null || level == null || mc.gameMode == null || mc.screen != null) {
+            reset();
+            wasDown = down; // avoid a phantom "press" when a screen closes while the button is held
+            if (!down) holdTriggered = false;
             return;
         }
 
-        Inventory inventory = player.getInventory();
+        boolean pressed = down && !wasDown;
+        wasDown = down;
+        if (!down) holdTriggered = false;
 
-        if (triggered) {
-            // This hold already used its one sequence: keep vanilla from placing/clicking more,
-            // and keep running the remaining steps of the current sequence.
-            suppressVanillaUse(mc);
-            if (!steps.isEmpty() && tickCounter >= nextStepTick) {
-                runNextStep(mc, player, level, inventory);
-            }
-            return;
+        if (pressed && steps.isEmpty()) {
+            tryStart(mc, player, level);
         }
+        if (holdTriggered && down) {
+            suppressVanillaUse(mc); // held button must not let vanilla place/click more
+        }
+        advance(mc, player, level);
+    }
 
+    private void tryStart(Minecraft mc, LocalPlayer player, ClientLevel level) {
         // Sneaking turns block interactions into item placement, which would break charging.
         if (player.isShiftKeyDown()) return;
+        if (isBusy(player, level)) return; // eating / shielding / crystal fighting: leave vanilla alone
 
         if (!(mc.hitResult instanceof BlockHitResult hit) || hit.getType() != HitResult.Type.BLOCK) return;
 
+        Inventory inventory = player.getInventory();
         BlockPos pos = hit.getBlockPos();
         BlockState state = level.getBlockState(pos);
 
@@ -132,6 +171,18 @@ public final class AnchorMacroModule extends Module {
         } else if (player.getMainHandItem().is(Items.RESPAWN_ANCHOR)) {
             startPlacement(mc, player, level, inventory, hit);
         }
+    }
+
+    /** Eating/drinking, blocking with a shield, or crystal fighting. Checked at the start and before every step. */
+    private boolean isBusy(LocalPlayer player, ClientLevel level) {
+        if (player.isUsingItem() || player.isBlocking()) return true; // actually eating / blocking right now
+
+        ItemStack main = player.getMainHandItem();
+        if (main.is(Items.SHIELD) || main.has(DataComponents.CONSUMABLE)) return true; // right-click would block / eat
+
+        if (main.is(Items.END_CRYSTAL) || player.getOffhandItem().is(Items.END_CRYSTAL)) return true;
+        return !level.getEntitiesOfClass(EndCrystal.class,
+                player.getBoundingBox().inflate(CRYSTAL_RADIUS)).isEmpty();
     }
 
     private void startExistingAnchor(Minecraft mc, LocalPlayer player, ClientLevel level, Inventory inventory,
@@ -179,17 +230,24 @@ public final class AnchorMacroModule extends Module {
     }
 
     private void begin(Minecraft mc, LocalPlayer player, ClientLevel level, Inventory inventory) {
-        triggered = true; // exactly one sequence for this right-click hold
+        holdTriggered = true; // exactly one sequence for this click
         suppressVanillaUse(mc);
+        nextStepNanos = 0L;
         runNextStep(mc, player, level, inventory);
+    }
+
+    /** Runs the next step if its deadline has passed. */
+    private void advance(Minecraft mc, LocalPlayer player, ClientLevel level) {
+        if (steps.isEmpty() || System.nanoTime() < nextStepNanos) return;
+        runNextStep(mc, player, level, player.getInventory());
     }
 
     private void runNextStep(Minecraft mc, LocalPlayer player, ClientLevel level, Inventory inventory) {
         Step step = steps.pollFirst();
         if (step == null) return;
 
-        // Validity checks before every action; any failure ends this sequence (no retry within the hold).
-        if (player.isShiftKeyDown()) { steps.clear(); return; }
+        // Validity checks before every action; any failure ends this sequence (a new click starts a new one).
+        if (player.isShiftKeyDown() || isBusy(player, level)) { steps.clear(); return; }
         if (step != Step.PLACE) {
             if (!level.getBlockState(anchorPos).is(Blocks.RESPAWN_ANCHOR)) { steps.clear(); return; }
             if (requireAim && !(mc.hitResult instanceof BlockHitResult aim
@@ -231,7 +289,13 @@ public final class AnchorMacroModule extends Module {
             steps.clear();
             return;
         }
-        nextStepTick = tickCounter + STEP_TICKS; // exactly one action per tick
+
+        int delay = step == Step.PLACE ? chargeDelayTicks : detonateDelayTicks;
+        if (delay == 0 && !steps.isEmpty()) {
+            runNextStep(mc, player, level, inventory); // same tick, strictly in order
+        } else {
+            nextStepNanos = System.nanoTime() + delay * TICK_NANOS;
+        }
     }
 
     /**
@@ -278,7 +342,6 @@ public final class AnchorMacroModule extends Module {
     }
 
     private void reset() {
-        triggered = false;
         steps.clear();
         anchorSlot = -1;
         placeHit = null;
