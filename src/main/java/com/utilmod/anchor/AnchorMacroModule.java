@@ -1,6 +1,8 @@
 package com.utilmod.anchor;
 
 import com.google.gson.JsonObject;
+import com.utilmod.UtilityMod;
+import com.utilmod.crystal.CrystalModule;
 import com.utilmod.mixin.MinecraftAccessor;
 import com.utilmod.module.Module;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
@@ -14,7 +16,6 @@ import net.minecraft.core.component.DataComponents;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
-import net.minecraft.world.entity.boss.enderdragon.EndCrystal;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
@@ -41,8 +42,9 @@ import java.util.ArrayDeque;
  * Scheduling: the press and every step are checked every rendered frame (and every tick as a fallback
  * when the HUD is hidden), with real-time deadlines, so nothing waits for a tick boundary.
  *
- * Safety: nothing is activated (and a running sequence is cancelled) while you are eating/drinking,
- * blocking with a shield, or crystal fighting (end crystal in hand, on the crosshair, or within 6 blocks).
+ * Safety: nothing is activated (and a running sequence is cancelled) while you are eating/drinking or
+ * blocking with a shield, or while YOU are doing crystal work (the Crystal module is running, or you are
+ * holding an end crystal as you press right-click). End crystals merely existing nearby never block it.
  *
  * All actions go through the vanilla interaction path (MultiPlayerGameMode#useItemOn): one slot sync and
  * one use-item-on packet per action, nothing extra.
@@ -55,8 +57,6 @@ public final class AnchorMacroModule extends Module {
     private static final long TICK_NANOS = 50_000_000L;
     /** Each displayed hotbar slot stays up about one frame, so the display finishes with the real switching. */
     private static final long ANIM_HOLD_NANOS = 20_000_000L;
-    /** Crystals within this many blocks of the player count as "crystal fighting". */
-    private static final double CRYSTAL_RADIUS = 6.0;
 
     // ---- config ----
     private int detonateSlot = 8;           // hotbar index (config value 9 = index 8)
@@ -157,7 +157,7 @@ public final class AnchorMacroModule extends Module {
     private void tryStart(Minecraft mc, LocalPlayer player, ClientLevel level) {
         // Sneaking turns block interactions into item placement, which would break charging.
         if (player.isShiftKeyDown()) return;
-        if (isBusy(player, level)) return; // eating / shielding / crystal fighting: leave vanilla alone
+        if (isBusy(player, true)) return; // eating / shielding / your own crystal work: leave vanilla alone
 
         if (!(mc.hitResult instanceof BlockHitResult hit) || hit.getType() != HitResult.Type.BLOCK) return;
 
@@ -173,16 +173,25 @@ public final class AnchorMacroModule extends Module {
         }
     }
 
-    /** Eating/drinking, blocking with a shield, or crystal fighting. Checked at the start and before every step. */
-    private boolean isBusy(LocalPlayer player, ClientLevel level) {
+    /**
+     * Eating/drinking, blocking with a shield, or the player's own crystal activity.
+     * Checked at the start (with the held-item checks) and again before every step.
+     */
+    private boolean isBusy(LocalPlayer player, boolean checkHeldItems) {
         if (player.isUsingItem() || player.isBlocking()) return true; // actually eating / blocking right now
 
-        ItemStack main = player.getMainHandItem();
-        if (main.is(Items.SHIELD) || main.has(DataComponents.CONSUMABLE)) return true; // right-click would block / eat
+        if (checkHeldItems) {
+            ItemStack main = player.getMainHandItem();
+            if (main.is(Items.SHIELD) || main.has(DataComponents.CONSUMABLE)) return true; // right-click would block / eat
+            if (main.is(Items.END_CRYSTAL)) return true; // right-click with a crystal in hand = crystal action
+        }
+        return crystalModuleActive();
+    }
 
-        if (main.is(Items.END_CRYSTAL) || player.getOffhandItem().is(Items.END_CRYSTAL)) return true;
-        return !level.getEntitiesOfClass(EndCrystal.class,
-                player.getBoundingBox().inflate(CRYSTAL_RADIUS)).isEmpty();
+    /** True only while the Crystal module is actually running because of the player's own input. */
+    private static boolean crystalModuleActive() {
+        if (UtilityMod.modules() == null) return false;
+        return UtilityMod.modules().get(CrystalModule.ID) instanceof CrystalModule crystal && crystal.isActive();
     }
 
     private void startExistingAnchor(Minecraft mc, LocalPlayer player, ClientLevel level, Inventory inventory,
@@ -247,7 +256,8 @@ public final class AnchorMacroModule extends Module {
         if (step == null) return;
 
         // Validity checks before every action; any failure ends this sequence (a new click starts a new one).
-        if (player.isShiftKeyDown() || isBusy(player, level)) { steps.clear(); return; }
+        // Held items are only checked at the start: mid-sequence the hand is meant to hold anchor/glowstone.
+        if (player.isShiftKeyDown() || isBusy(player, false)) { steps.clear(); return; }
         if (step != Step.PLACE) {
             if (!level.getBlockState(anchorPos).is(Blocks.RESPAWN_ANCHOR)) { steps.clear(); return; }
             if (requireAim && !(mc.hitResult instanceof BlockHitResult aim
