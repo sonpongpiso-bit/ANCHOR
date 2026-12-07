@@ -30,21 +30,26 @@ import java.util.ArrayDeque;
  * One sequence per right-click activation (press -> release):
  *  - Looking at an existing respawn anchor (any held item): [charge if uncharged] -> detonate (slot 9).
  *  - Holding an anchor and looking at a block: place -> charge -> detonate (slot 9).
- * Actions are spaced by configurable tick gaps (0 = same tick, 1 = 50 ms). Holding right-click
- * never starts a second sequence; releasing and pressing again allows exactly one new one.
- * All actions go through the vanilla interaction path (MultiPlayerGameMode#useItemOn).
+ * Exactly one action per tick (1 tick = 50 ms between actions). Holding right-click never starts a
+ * second sequence; releasing and pressing again allows exactly one new one.
+ * All actions go through the vanilla interaction path (MultiPlayerGameMode#useItemOn): one slot sync and
+ * one use-item-on packet per action, nothing extra.
+ * Every real slot switch is recorded for the hotbar display, held for one tick so it matches the switching speed.
  */
 public final class AnchorMacroModule extends Module {
     public static final String ID = "anchor_macro";
 
     private enum Step { PLACE, CHARGE, DETONATE }
 
+    /** Exactly 1 tick (50 ms) between actions. */
+    private static final int STEP_TICKS = 1;
+    /** Each displayed hotbar slot stays up for one tick, matching the real switching speed (visual only). */
+    private static final long ANIM_HOLD_NANOS = 50_000_000L;
+
     // ---- config ----
     private int detonateSlot = 8;           // hotbar index (config value 9 = index 8)
     private boolean hotbarAnimation = true; // visual-only display of every real slot switch
     private boolean swingHand = true;       // vanilla sends an arm swing per successful interaction
-    private int placeToChargeTicks = 0;     // ticks between placing and charging (0 = same tick)
-    private int chargeToDetonateTicks = 1;  // ticks between charging and detonating (1 = 50 ms)
 
     // ---- state ----
     private boolean triggered;              // a sequence was started during this right-click hold
@@ -79,12 +84,7 @@ public final class AnchorMacroModule extends Module {
         if (section.has("swingHand") && section.get("swingHand").isJsonPrimitive()) {
             swingHand = section.get("swingHand").getAsBoolean();
         }
-        if (section.has("placeToChargeTicks") && section.get("placeToChargeTicks").isJsonPrimitive()) {
-            placeToChargeTicks = Math.max(0, Math.min(10, section.get("placeToChargeTicks").getAsInt()));
-        }
-        if (section.has("chargeToDetonateTicks") && section.get("chargeToDetonateTicks").isJsonPrimitive()) {
-            chargeToDetonateTicks = Math.max(0, Math.min(10, section.get("chargeToDetonateTicks").getAsInt()));
-        }
+        // Timing is fixed at 1 tick; old tick keys in the config file are ignored.
     }
 
     @Override
@@ -92,8 +92,6 @@ public final class AnchorMacroModule extends Module {
         section.addProperty("detonateSlot", detonateSlot + 1);
         section.addProperty("hotbarAnimation", hotbarAnimation);
         section.addProperty("swingHand", swingHand);
-        section.addProperty("placeToChargeTicks", placeToChargeTicks);
-        section.addProperty("chargeToDetonateTicks", chargeToDetonateTicks);
     }
 
     @Override
@@ -233,12 +231,7 @@ public final class AnchorMacroModule extends Module {
             steps.clear();
             return;
         }
-
-        int delay = step == Step.PLACE ? placeToChargeTicks : chargeToDetonateTicks;
-        nextStepTick = tickCounter + delay;
-        if (delay == 0 && !steps.isEmpty()) {
-            runNextStep(mc, player, level, inventory); // 0-tick gap: next action in the same tick, in order
-        }
+        nextStepTick = tickCounter + STEP_TICKS; // exactly one action per tick
     }
 
     /**
@@ -260,7 +253,7 @@ public final class AnchorMacroModule extends Module {
         if (previous == slot) return;
         inventory.setSelectedSlot(slot);
         if (hotbarAnimation) {
-            HotbarAnimation.recordSwitch(previous, slot);
+            HotbarAnimation.recordSwitch(previous, slot, ANIM_HOLD_NANOS);
         }
     }
 
