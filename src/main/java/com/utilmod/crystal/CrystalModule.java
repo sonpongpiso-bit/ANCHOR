@@ -268,11 +268,16 @@ public final class CrystalModule extends Module {
         return -1;
     }
 
-    private void release() {
+       private void release() {
         armed = false;
         armedSlot = -1;
         targetPos = null;
         supportHit = null;
         pendingPlaceTick = -1;
+    }
+
+    /** True while this module is actually running (right-click held with a crystal started it). */
+    public boolean isActive() {
+        return armed;
     }
 }
