@@ -62,8 +62,8 @@ public final class AnchorMacroModule extends Module {
     private int detonateSlot = 8;           // hotbar index (config value 9 = index 8)
     private boolean hotbarAnimation = true; // visual-only display of every real slot switch
     private boolean swingHand = true;       // vanilla sends an arm swing per successful interaction
-    private int chargeDelayTicks = 1;       // place -> charge (0 = same tick, still in order)
-    private int detonateDelayTicks = 1;     // charge -> detonate (1 = 50 ms)
+    private int chargeDelayTicks = 2;       // place -> charge (0 = same tick, still in order)
+    private int detonateDelayTicks = 2;     // charge -> detonate (1 = 50 ms)
 
     // ---- state ----
     private boolean wasDown;                // right-click state last time we looked (edge detection)
